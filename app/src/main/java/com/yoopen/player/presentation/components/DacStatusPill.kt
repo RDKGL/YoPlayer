@@ -3,6 +3,7 @@ package com.yoopen.player.presentation.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,14 +23,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yoopen.player.data.usb.UsbDacState
+import java.util.Locale
 
 private val YellowDacDot = Color(0xFFFFCC00)
-private val GreenDacDot = Color(0xFF4CAF50)
+private val GreenDacDot = Color(0xFF69F0AE)
 
 @Composable
 fun DacStatusPill(
@@ -38,11 +41,14 @@ fun DacStatusPill(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null
 ) {
-    val isConnected = dacState is UsbDacState.Connected
-    val deviceName = if (isConnected) (dacState as UsbDacState.Connected).deviceName else null
+    val connected = dacState as? UsbDacState.Connected
+    val deviceName = connected?.deviceName
+    val rateBadge = connected?.sampleRate?.takeIf { it > 0 }?.let { hz ->
+        if (hz % 1000 == 0) "${hz / 1000}k" else String.format(Locale.US, "%.1fk", hz / 1000.0)
+    }
 
     AnimatedVisibility(
-        visible = isConnected && !deviceName.isNullOrBlank(),
+        visible = connected != null && !deviceName.isNullOrBlank(),
         enter = fadeIn(),
         exit = fadeOut()
     ) {
@@ -51,7 +57,11 @@ fun DacStatusPill(
                 .clip(RoundedCornerShape(20.dp))
                 .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier),
             shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.85f),
+            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f),
+            border = BorderStroke(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+            ),
             tonalElevation = 2.dp
         ) {
             Row(
@@ -59,15 +69,28 @@ fun DacStatusPill(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
-                // Colored dot indicator
                 Box(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (isUsbDacActive) YellowDacDot else GreenDacDot)
+                        .background(if (isUsbDacActive) GreenDacDot else YellowDacDot)
                 )
 
                 Spacer(modifier = Modifier.width(8.dp))
+
+                if (rateBadge != null) {
+                    Text(
+                        text = rateBadge,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
 
                 Text(
                     text = deviceName ?: "USB DAC",

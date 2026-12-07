@@ -332,6 +332,8 @@ fun HomeScreen(
         needsScrollRestore = false
     }
 
+    var showDacDiagnosticsSheet by remember { mutableStateOf(false) }
+
     Box(
         modifier = Modifier.fillMaxSize()
     ) {
@@ -347,7 +349,7 @@ fun HomeScreen(
                     dacState = dacState,
                     isUsbDacActive = isUsbDacActive,
                     onDacPillClick = {
-                        playerViewModel.showPlayer()
+                        showDacDiagnosticsSheet = true
                     }
                 )
             }
@@ -556,6 +558,16 @@ fun HomeScreen(
                     navController.navigateSafely(Screen.GenreDetail.createRoute(java.net.URLEncoder.encode(it, "UTF-8")))
                 }
             }
+        )
+    }
+
+    if (showDacDiagnosticsSheet) {
+        val currentSong = playerViewModel.stablePlayerState.collectAsStateWithLifecycle().value.currentSong
+        com.yoopen.player.presentation.components.DacDiagnosticsSheet(
+            usbDacManager = playerViewModel.usbDirectDacManager,
+            logBuffer = playerViewModel.playerLogBuffer,
+            currentTrackLabel = currentSong?.let { "${it.artist} — ${it.title}" },
+            onDismiss = { showDacDiagnosticsSheet = false }
         )
     }
 }

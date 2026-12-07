@@ -33,7 +33,7 @@
 #define USB_SPEED_SUPER 5
 #endif
 
-static const size_t RING_BUFFER_SIZE = 256 * 1024; // 256 KB per stream
+static const size_t RING_BUFFER_SIZE = 512 * 1024; // 512 KB per stream (handles 384 kHz / 32-bit zero-underrun)
 static const size_t MAX_FIR_TAIL = 64;
 static const int MAX_CHANNELS = 8;
 static const int NUM_STREAMS = 2;
@@ -46,12 +46,18 @@ struct NativeAudioStream {
     std::atomic<int> sourceSampleRate{44100};
     std::atomic<int> sourceChannels{2};
 
+    // Smooth anti-pop envelope & volume ramp (ISO thread only)
+    float rampEnv{0.0f};
+    float smoothedGain{1.0f};
+    uint32_t ditherState{0x12345678u};
+
     // Per-stream DSP state (protected by stream writer thread)
     float firTail[MAX_CHANNELS][MAX_FIR_TAIL];
     size_t firTailCount{0};
     float rsWin[2][4];
     int rsWinCount{0};
     double rsFrac{0.0};
+    uint32_t writeDitherState{0x87654321u};
 
     void resetDsp() {
         firTailCount = 0;
@@ -70,6 +76,8 @@ struct NativeAudioStream {
     void resetAll() {
         isPaused.store(true, std::memory_order_release);
         volumeScale.store(1.0f, std::memory_order_relaxed);
+        rampEnv = 0.0f;
+        smoothedGain = 1.0f;
         resetBufferAndDsp();
     }
 };
@@ -90,18 +98,44 @@ static std::atomic<int> g_epOut{0};
 static std::atomic<int> g_maxPacketSize{1024};
 static std::atomic<int> g_epInterval{1};
 static std::atomic<int> g_sampleRate{44100};
-static std::atomic<int> g_subframeSize{2}; // 2 = 16-bit, 3 = 24-bit packed, 4 = 32-bit slot
+static std::atomic<int> g_subframeSize{2}; // 2 = 16-bit, 3 = 24-bit packed, 4 = 32-bit native
 static std::atomic<int> g_channels{2};     // Always 2ch stereo to USB DAC
 
+// Real-time diagnostic telemetry counters
+static std::atomic<int64_t> g_ioErrorCount{0};
+static std::atomic<int64_t> g_underrunCount{0};
+static std::atomic<int64_t> g_totalSubmittedUrbs{0};
+static std::atomic<int> g_usbBusSpeed{0};
+static std::atomic<int> g_microframeFps{1000};
+static std::atomic<int> g_isoPacketsPerUrb{8};
+static std::atomic<int> g_numUrbs{16};
+
 // ---------------------------------------------------------------------------
-// Real-time Sample Scaling & Dual-Stream Crossfade Mixing Helpers
+// High-Precision 64-bit DSP, TPDF Dithering & Full 32-bit PCM Helpers
 // ---------------------------------------------------------------------------
+
+static inline uint32_t xorshift32(uint32_t& state) {
+    uint32_t x = state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state = x;
+    return x;
+}
+
+// Triangular Probability Density Function (TPDF) dither in [-1.0, +1.0] LSB
+static inline double tpdf_dither(uint32_t& state) {
+    constexpr double kInvMax = 1.0 / 4294967295.0;
+    double r1 = static_cast<double>(xorshift32(state)) * kInvMax;
+    double r2 = static_cast<double>(xorshift32(state)) * kInvMax;
+    return r1 - r2;
+}
 
 static inline int32_t read_container_sample(const uint8_t* p, int sf) {
     if (sf == 2) {
-        return *reinterpret_cast<const int16_t*>(p);
+        return static_cast<int32_t>(*reinterpret_cast<const int16_t*>(p));
     } else if (sf == 4) {
-        return (*reinterpret_cast<const int32_t*>(p)) >> 8;
+        return *reinterpret_cast<const int32_t*>(p);
     } else {
         uint32_t u = static_cast<uint32_t>(p[0]) |
                     (static_cast<uint32_t>(p[1]) << 8) |
@@ -111,28 +145,65 @@ static inline int32_t read_container_sample(const uint8_t* p, int sf) {
     }
 }
 
-static inline void write_container_sample(uint8_t* p, int32_t val, int sf) {
+static inline void write_container_sample_dithered(uint8_t* p, double val, int sf, uint32_t& ditherState) {
     if (sf == 2) {
-        int16_t s16 = static_cast<int16_t>(std::clamp(val, -32768, 32767));
-        *reinterpret_cast<int16_t*>(p) = s16;
+        double d = val + tpdf_dither(ditherState);
+        int64_t q = static_cast<int64_t>(d >= 0.0 ? (d + 0.5) : (d - 0.5));
+        *reinterpret_cast<int16_t*>(p) = static_cast<int16_t>(std::clamp<int64_t>(q, -32768, 32767));
     } else if (sf == 4) {
-        int32_t s24 = std::clamp(val, -8388608, 8388607);
-        *reinterpret_cast<int32_t*>(p) = (s24 << 8);
+        int64_t q = static_cast<int64_t>(val >= 0.0 ? (val + 0.5) : (val - 0.5));
+        *reinterpret_cast<int32_t*>(p) = static_cast<int32_t>(std::clamp<int64_t>(q, -2147483648LL, 2147483647LL));
     } else {
-        int32_t s24 = std::clamp(val, -8388608, 8388607);
+        double d = val + tpdf_dither(ditherState);
+        int64_t q = static_cast<int64_t>(d >= 0.0 ? (d + 0.5) : (d - 0.5));
+        int32_t s24 = static_cast<int32_t>(std::clamp<int64_t>(q, -8388608, 8388607));
         p[0] = static_cast<uint8_t>(s24 & 0xFF);
         p[1] = static_cast<uint8_t>((s24 >> 8) & 0xFF);
         p[2] = static_cast<uint8_t>((s24 >> 16) & 0xFF);
     }
 }
 
-static inline void scale_buffer_in_place(uint8_t* buf, size_t bytes, int sf, float gain) {
-    size_t numSamples = bytes / static_cast<size_t>(sf);
-    for (size_t i = 0; i < numSamples; ++i) {
-        uint8_t* p = buf + i * sf;
-        int32_t s = read_container_sample(p, sf);
-        int32_t scaled = static_cast<int32_t>(s * gain);
-        write_container_sample(p, scaled, sf);
+static inline void apply_gain_and_ramp_in_place(
+    uint8_t* buf,
+    size_t bytes,
+    int sf,
+    float targetGain,
+    float targetRamp,
+    float& curGain,
+    float& curRamp,
+    int sampleRate,
+    uint32_t& ditherState
+) {
+    size_t bytesPerFrame = 2 * static_cast<size_t>(sf);
+    size_t numFrames = bytes / bytesPerFrame;
+    if (numFrames == 0) return;
+
+    // Fast 100% bit-perfect bypass: do not touch a single bit when gain and ramp are unity
+    if (curGain >= 0.99995f && targetGain >= 0.99995f &&
+        curRamp >= 0.99995f && targetRamp >= 0.99995f) {
+        curGain = 1.0f;
+        curRamp = 1.0f;
+        return;
+    }
+
+    // ~4 ms linear anti-pop ramp & ~8 ms de-zippered volume smoothing
+    const float rampStep = 1.0f / std::max(32.0f, sampleRate * 0.004f);
+    const float gainStep = 1.0f / std::max(64.0f, sampleRate * 0.008f);
+
+    for (size_t f = 0; f < numFrames; ++f) {
+        if (curRamp < targetRamp) curRamp = std::min(targetRamp, curRamp + rampStep);
+        else if (curRamp > targetRamp) curRamp = std::max(targetRamp, curRamp - rampStep);
+
+        if (curGain < targetGain) curGain = std::min(targetGain, curGain + gainStep);
+        else if (curGain > targetGain) curGain = std::max(targetGain, curGain - gainStep);
+
+        const double g = static_cast<double>(curGain) * static_cast<double>(curRamp);
+        uint8_t* framePtr = buf + f * bytesPerFrame;
+
+        int32_t sL = read_container_sample(framePtr, sf);
+        int32_t sR = read_container_sample(framePtr + sf, sf);
+        write_container_sample_dithered(framePtr, static_cast<double>(sL) * g, sf, ditherState);
+        write_container_sample_dithered(framePtr + sf, static_cast<double>(sR) * g, sf, ditherState);
     }
 }
 
@@ -142,15 +213,15 @@ static inline void mix_two_buffers(
     const uint8_t* buf1,
     size_t bytes,
     int sf,
-    float gain0,
-    float gain1
+    double gain0,
+    double gain1,
+    uint32_t& ditherState
 ) {
     size_t numSamples = bytes / static_cast<size_t>(sf);
     for (size_t i = 0; i < numSamples; ++i) {
-        int32_t s0 = read_container_sample(buf0 + i * sf, sf);
-        int32_t s1 = read_container_sample(buf1 + i * sf, sf);
-        int32_t mixed = static_cast<int32_t>(s0 * gain0 + s1 * gain1);
-        write_container_sample(dst + i * sf, mixed, sf);
+        double s0 = static_cast<double>(read_container_sample(buf0 + i * sf, sf));
+        double s1 = static_cast<double>(read_container_sample(buf1 + i * sf, sf));
+        write_container_sample_dithered(dst + i * sf, s0 * gain0 + s1 * gain1, sf, ditherState);
     }
 }
 
@@ -185,16 +256,32 @@ static void fill_urb_packets(
     uint32_t remainder = static_cast<uint32_t>(sr % fps);
 
     float masterVol = g_masterVolumeScale.load(std::memory_order_relaxed);
-    bool active0 = !g_streams[0].isPaused.load(std::memory_order_acquire) &&
-                   g_streams[0].ringBuffer.available() > 0;
-    bool active1 = !g_streams[1].isPaused.load(std::memory_order_acquire) &&
-                   g_streams[1].ringBuffer.available() > 0;
+    bool paused0 = g_streams[0].isPaused.load(std::memory_order_acquire);
+    bool paused1 = g_streams[1].isPaused.load(std::memory_order_acquire);
+
+    size_t avail0 = g_streams[0].ringBuffer.available();
+    size_t avail1 = g_streams[1].ringBuffer.available();
+
+    // Allow graceful 4ms ramp-down even if just paused, as long as rampEnv > 0 and data remains
+    bool active0 = (!paused0 || g_streams[0].rampEnv > 0.001f) && avail0 > 0;
+    bool active1 = (!paused1 || g_streams[1].rampEnv > 0.001f) && avail1 > 0;
+
+    if (!paused0 && avail0 == 0 && g_streams[0].playedFrames.load(std::memory_order_relaxed) > 0) {
+        g_underrunCount.fetch_add(1, std::memory_order_relaxed);
+        g_streams[0].rampEnv = 0.0f;
+    }
+    if (!paused1 && avail1 == 0 && g_streams[1].playedFrames.load(std::memory_order_relaxed) > 0) {
+        g_underrunCount.fetch_add(1, std::memory_order_relaxed);
+        g_streams[1].rampEnv = 0.0f;
+    }
 
     float vol0 = masterVol * g_streams[0].volumeScale.load(std::memory_order_relaxed);
     float vol1 = masterVol * g_streams[1].volumeScale.load(std::memory_order_relaxed);
+    float targetRamp0 = paused0 ? 0.0f : 1.0f;
+    float targetRamp1 = paused1 ? 0.0f : 1.0f;
 
-    uint8_t mixScratch0[3072];
-    uint8_t mixScratch1[3072];
+    uint8_t mixScratch0[4096];
+    uint8_t mixScratch1[4096];
     size_t offset = 0;
 
     for (int p = 0; p < num_packets; ++p) {
@@ -219,35 +306,64 @@ static void fill_urb_packets(
 
         if (!active0 && !active1) {
             memset(pkt_dest, 0, pkt_len);
+            if (paused0) g_streams[0].rampEnv = 0.0f;
+            if (paused1) g_streams[1].rampEnv = 0.0f;
         } else if (active0 && !active1) {
             size_t read_bytes = g_streams[0].ringBuffer.read(pkt_dest, pkt_len);
+            if (read_bytes < pkt_len) {
+                memset(pkt_dest + read_bytes, 0, pkt_len - read_bytes);
+            }
             if (read_bytes > 0) {
                 g_streams[0].playedFrames.fetch_add(read_bytes / bytesPerFrame, std::memory_order_relaxed);
-                if (vol0 < 0.999f) {
-                    scale_buffer_in_place(pkt_dest, read_bytes, sf, vol0);
-                }
+                apply_gain_and_ramp_in_place(
+                    pkt_dest, read_bytes, sf,
+                    vol0, targetRamp0,
+                    g_streams[0].smoothedGain, g_streams[0].rampEnv,
+                    sr, g_streams[0].ditherState
+                );
             }
-            if (g_streams[0].ringBuffer.available() == 0) active0 = false;
+            if (g_streams[0].ringBuffer.available() == 0 || (paused0 && g_streams[0].rampEnv <= 0.001f)) {
+                active0 = false;
+            }
         } else if (!active0 && active1) {
             size_t read_bytes = g_streams[1].ringBuffer.read(pkt_dest, pkt_len);
+            if (read_bytes < pkt_len) {
+                memset(pkt_dest + read_bytes, 0, pkt_len - read_bytes);
+            }
             if (read_bytes > 0) {
                 g_streams[1].playedFrames.fetch_add(read_bytes / bytesPerFrame, std::memory_order_relaxed);
-                if (vol1 < 0.999f) {
-                    scale_buffer_in_place(pkt_dest, read_bytes, sf, vol1);
-                }
+                apply_gain_and_ramp_in_place(
+                    pkt_dest, read_bytes, sf,
+                    vol1, targetRamp1,
+                    g_streams[1].smoothedGain, g_streams[1].rampEnv,
+                    sr, g_streams[1].ditherState
+                );
             }
-            if (g_streams[1].ringBuffer.available() == 0) active1 = false;
+            if (g_streams[1].ringBuffer.available() == 0 || (paused1 && g_streams[1].rampEnv <= 0.001f)) {
+                active1 = false;
+            }
         } else {
-            // Both Stream 0 and Stream 1 active simultaneously (Real-time Crossfade Mixing!)
+            // Both Stream 0 and Stream 1 active simultaneously (Real-time 64-bit Crossfade Mixing!)
             size_t read0 = g_streams[0].ringBuffer.read(mixScratch0, pkt_len);
+            if (read0 < pkt_len) memset(mixScratch0 + read0, 0, pkt_len - read0);
             size_t read1 = g_streams[1].ringBuffer.read(mixScratch1, pkt_len);
+            if (read1 < pkt_len) memset(mixScratch1 + read1, 0, pkt_len - read1);
             if (read0 > 0) {
                 g_streams[0].playedFrames.fetch_add(read0 / bytesPerFrame, std::memory_order_relaxed);
             }
             if (read1 > 0) {
                 g_streams[1].playedFrames.fetch_add(read1 / bytesPerFrame, std::memory_order_relaxed);
             }
-            mix_two_buffers(pkt_dest, mixScratch0, mixScratch1, pkt_len, sf, vol0, vol1);
+            g_streams[0].rampEnv = targetRamp0;
+            g_streams[1].rampEnv = targetRamp1;
+            g_streams[0].smoothedGain = vol0;
+            g_streams[1].smoothedGain = vol1;
+            mix_two_buffers(
+                pkt_dest, mixScratch0, mixScratch1, pkt_len, sf,
+                static_cast<double>(vol0) * targetRamp0,
+                static_cast<double>(vol1) * targetRamp1,
+                g_streams[0].ditherState
+            );
             if (g_streams[0].ringBuffer.available() == 0) active0 = false;
             if (g_streams[1].ringBuffer.available() == 0) active1 = false;
         }
@@ -286,7 +402,7 @@ static void audio_transfer_loop() {
     int fd = g_nativeFd.load(std::memory_order_acquire);
     int ep = g_epOut.load(std::memory_order_acquire);
     int maxPkt = g_maxPacketSize.load(std::memory_order_acquire);
-    if (maxPkt <= 0 || maxPkt > 3072) maxPkt = 1024;
+    if (maxPkt <= 0 || maxPkt > 4096) maxPkt = 1024;
     int epInterval = g_epInterval.load(std::memory_order_acquire);
 
     if (fd < 0) {
@@ -296,6 +412,7 @@ static void audio_transfer_loop() {
 
     // Determine USB bus speed & microframe frequency
     int speed = ioctl(fd, USBDEVFS_GET_SPEED, 0);
+    g_usbBusSpeed.store(speed > 0 ? speed : 0, std::memory_order_relaxed);
 
     bool is_high_speed = false;
     if (speed == USB_SPEED_HIGH || speed == USB_SPEED_SUPER) {
@@ -313,6 +430,9 @@ static void audio_transfer_loop() {
     }
     int num_packets = (fps >= 4000) ? 32 : 8; // 4 ms (High-Speed) or 8 ms (Full-Speed)
     const int NUM_URBS = 16;                  // 16 in-flight URBs = 64-128 ms jitter-free queue
+    g_microframeFps.store(fps, std::memory_order_relaxed);
+    g_isoPacketsPerUrb.store(num_packets, std::memory_order_relaxed);
+    g_numUrbs.store(NUM_URBS, std::memory_order_relaxed);
 
     LOGI("ISO Thread started: FD=%d, EP=0x%02X, speed=%d, fps=%d, num_pkts=%d, maxPkt=%d",
          fd, ep, speed, fps, num_packets, maxPkt);
@@ -355,7 +475,9 @@ static void audio_transfer_loop() {
         if (ret == 0) {
             slots[i].in_flight = true;
             in_flight_count++;
+            g_totalSubmittedUrbs.fetch_add(1, std::memory_order_relaxed);
         } else {
+            g_ioErrorCount.fetch_add(1, std::memory_order_relaxed);
             LOGW("Initial SUBMITURB[%d] failed: errno=%d", i, errno);
         }
     }
@@ -375,6 +497,7 @@ static void audio_transfer_loop() {
                 LOGE("REAPURB: stopping (errno=%d)", err);
                 break;
             }
+            g_ioErrorCount.fetch_add(1, std::memory_order_relaxed);
             if (err == ESHUTDOWN) {
                 usleep(5000);
                 continue;
@@ -385,6 +508,9 @@ static void audio_transfer_loop() {
         }
 
         if (!reaped) continue;
+        if (reaped->error_count > 0) {
+            g_ioErrorCount.fetch_add(reaped->error_count, std::memory_order_relaxed);
+        }
 
         UrbSlot* slot = reinterpret_cast<UrbSlot*>(reaped->usercontext);
         if (!slot) continue;
@@ -405,6 +531,7 @@ static void audio_transfer_loop() {
             if (ret == 0) {
                 slot->in_flight = true;
                 in_flight_count++;
+                g_totalSubmittedUrbs.fetch_add(1, std::memory_order_relaxed);
                 break;
             }
             int err = errno;
@@ -412,6 +539,7 @@ static void audio_transfer_loop() {
                 LOGE("SUBMITURB: stopping (errno=%d)", err);
                 goto cleanup;
             }
+            g_ioErrorCount.fetch_add(1, std::memory_order_relaxed);
             if (err == ESHUTDOWN || err == EPIPE || err == EPROTO) {
                 usleep(5000);
                 retries++;
@@ -598,16 +726,19 @@ static size_t process_fir_decimation(
                 acc = std::clamp(acc, -1.0f, 1.0f);
 
                 if (sf == 2) {
-                    int16_t s16 = static_cast<int16_t>(std::clamp(acc * 32767.0f, -32768.0f, 32767.0f));
+                    double d = static_cast<double>(acc) * 32767.0 + tpdf_dither(stream.writeDitherState);
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? (d + 0.5) : (d - 0.5));
                     int16_t* p = reinterpret_cast<int16_t*>(outChunkBuf + (f * ch + c) * 2);
-                    *p = s16;
+                    *p = static_cast<int16_t>(std::clamp<int64_t>(q, -32768, 32767));
                 } else if (sf == 4) {
-                    int32_t s24 = static_cast<int32_t>(std::clamp(acc * 8388607.0f, -8388608.0f, 8388607.0f));
-                    int32_t s32 = s24 << 8;
+                    double d = static_cast<double>(acc) * 2147483647.0;
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? (d + 0.5) : (d - 0.5));
                     int32_t* p = reinterpret_cast<int32_t*>(outChunkBuf + (f * ch + c) * 4);
-                    *p = s32;
+                    *p = static_cast<int32_t>(std::clamp<int64_t>(q, -2147483648LL, 2147483647LL));
                 } else {
-                    int32_t s24 = static_cast<int32_t>(std::clamp(acc * 8388607.0f, -8388608.0f, 8388607.0f));
+                    double d = static_cast<double>(acc) * 8388607.0 + tpdf_dither(stream.writeDitherState);
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? (d + 0.5) : (d - 0.5));
+                    int32_t s24 = static_cast<int32_t>(std::clamp<int64_t>(q, -8388608, 8388607));
                     uint8_t* p = outChunkBuf + (f * ch + c) * 3;
                     p[0] = static_cast<uint8_t>(s24 & 0xFF);
                     p[1] = static_cast<uint8_t>((s24 >> 8) & 0xFF);
@@ -739,20 +870,24 @@ static inline float catmull_rom(float y0, float y1, float y2, float y3, float t)
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
-static inline void pack_stereo_sample(uint8_t* dst, float l, float r, int sf) {
+static inline void pack_stereo_sample(uint8_t* dst, float l, float r, int sf, uint32_t& ditherState) {
     if (sf == 2) {
         int16_t* p = reinterpret_cast<int16_t*>(dst);
-        p[0] = static_cast<int16_t>(std::clamp(l * 32767.0f, -32768.0f, 32767.0f));
-        p[1] = static_cast<int16_t>(std::clamp(r * 32767.0f, -32768.0f, 32767.0f));
+        double dl = static_cast<double>(l) * 32767.0 + tpdf_dither(ditherState);
+        double dr = static_cast<double>(r) * 32767.0 + tpdf_dither(ditherState);
+        p[0] = static_cast<int16_t>(std::clamp<int64_t>(static_cast<int64_t>(dl >= 0.0 ? dl + 0.5 : dl - 0.5), -32768, 32767));
+        p[1] = static_cast<int16_t>(std::clamp<int64_t>(static_cast<int64_t>(dr >= 0.0 ? dr + 0.5 : dr - 0.5), -32768, 32767));
     } else if (sf == 4) {
         int32_t* p = reinterpret_cast<int32_t*>(dst);
-        int32_t l24 = static_cast<int32_t>(std::clamp(l * 8388607.0f, -8388608.0f, 8388607.0f));
-        int32_t r24 = static_cast<int32_t>(std::clamp(r * 8388607.0f, -8388608.0f, 8388607.0f));
-        p[0] = l24 << 8;
-        p[1] = r24 << 8;
+        double dl = static_cast<double>(l) * 2147483647.0;
+        double dr = static_cast<double>(r) * 2147483647.0;
+        p[0] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(dl >= 0.0 ? dl + 0.5 : dl - 0.5), -2147483648LL, 2147483647LL));
+        p[1] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(dr >= 0.0 ? dr + 0.5 : dr - 0.5), -2147483648LL, 2147483647LL));
     } else {
-        int32_t l24 = static_cast<int32_t>(std::clamp(l * 8388607.0f, -8388608.0f, 8388607.0f));
-        int32_t r24 = static_cast<int32_t>(std::clamp(r * 8388607.0f, -8388608.0f, 8388607.0f));
+        double dl = static_cast<double>(l) * 8388607.0 + tpdf_dither(ditherState);
+        double dr = static_cast<double>(r) * 8388607.0 + tpdf_dither(ditherState);
+        int32_t l24 = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(dl >= 0.0 ? dl + 0.5 : dl - 0.5), -8388608, 8388607));
+        int32_t r24 = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(dr >= 0.0 ? dr + 0.5 : dr - 0.5), -8388608, 8388607));
         dst[0] = static_cast<uint8_t>(l24 & 0xFF);
         dst[1] = static_cast<uint8_t>((l24 >> 8) & 0xFF);
         dst[2] = static_cast<uint8_t>((l24 >> 16) & 0xFF);
@@ -824,7 +959,7 @@ static size_t process_universal_resample(
             outL = std::clamp(outL, -1.0f, 1.0f);
             outR = std::clamp(outR, -1.0f, 1.0f);
 
-            pack_stereo_sample(outChunkBuf + chunkCount * outBytesPerFrame, outL, outR, sf);
+            pack_stereo_sample(outChunkBuf + chunkCount * outBytesPerFrame, outL, outR, sf, stream.writeDitherState);
             chunkCount++;
             outWritten++;
 
@@ -973,7 +1108,9 @@ static size_t process_and_write_pcm(
                                   (static_cast<uint32_t>(src[srcIdx + 1]) << 8) |
                                   (static_cast<uint32_t>(src[srcIdx + 2]) << 16);
                     if (u24 & 0x00800000) u24 |= 0xFF000000;
-                    tempBuf[i] = static_cast<int16_t>(static_cast<int32_t>(u24) >> 8);
+                    double d = (static_cast<double>(static_cast<int32_t>(u24)) / 256.0) + tpdf_dither(stream.writeDitherState);
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? d + 0.5 : d - 0.5);
+                    tempBuf[i] = static_cast<int16_t>(std::clamp<int64_t>(q, -32768, 32767));
                 }
                 size_t written = stream.ringBuffer.write(reinterpret_cast<const uint8_t*>(tempBuf), chunk * sizeof(int16_t));
                 size_t sw = written / sizeof(int16_t);
@@ -994,9 +1131,9 @@ static size_t process_and_write_pcm(
             while (samplesProcessed < numSamples) {
                 size_t chunk = std::min(numSamples - samplesProcessed, (size_t)1024);
                 for (size_t i = 0; i < chunk; ++i) {
-                    float v = std::clamp(fsrc[samplesProcessed + i], -1.0f, 1.0f);
-                    int32_t s24 = static_cast<int32_t>(v * 8388607.0f);
-                    tempBuf[i] = s24 << 8;
+                    double v = std::clamp(static_cast<double>(fsrc[samplesProcessed + i]), -1.0, 1.0);
+                    int64_t q = static_cast<int64_t>(v * 2147483647.0 + (v >= 0.0 ? 0.5 : -0.5));
+                    tempBuf[i] = static_cast<int32_t>(std::clamp<int64_t>(q, -2147483648LL, 2147483647LL));
                 }
                 size_t written = stream.ringBuffer.write(reinterpret_cast<const uint8_t*>(tempBuf), chunk * sizeof(int32_t));
                 size_t sw = written / sizeof(int32_t);
@@ -1009,8 +1146,10 @@ static size_t process_and_write_pcm(
             while (samplesProcessed < numSamples) {
                 size_t chunk = std::min(numSamples - samplesProcessed, (size_t)1024);
                 for (size_t i = 0; i < chunk; ++i) {
-                    float v = std::clamp(fsrc[samplesProcessed + i], -1.0f, 1.0f);
-                    tempBuf[i] = static_cast<int16_t>(v * 32767.0f);
+                    double v = std::clamp(static_cast<double>(fsrc[samplesProcessed + i]), -1.0, 1.0);
+                    double d = v * 32767.0 + tpdf_dither(stream.writeDitherState);
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? d + 0.5 : d - 0.5);
+                    tempBuf[i] = static_cast<int16_t>(std::clamp<int64_t>(q, -32768, 32767));
                 }
                 size_t written = stream.ringBuffer.write(reinterpret_cast<const uint8_t*>(tempBuf), chunk * sizeof(int16_t));
                 size_t sw = written / sizeof(int16_t);
@@ -1023,8 +1162,10 @@ static size_t process_and_write_pcm(
             while (samplesProcessed < numSamples) {
                 size_t chunk = std::min(numSamples - samplesProcessed, (size_t)1024);
                 for (size_t i = 0; i < chunk; ++i) {
-                    float v = std::clamp(fsrc[samplesProcessed + i], -1.0f, 1.0f);
-                    int32_t val = static_cast<int32_t>(v * 8388607.0f);
+                    double v = std::clamp(static_cast<double>(fsrc[samplesProcessed + i]), -1.0, 1.0);
+                    double d = v * 8388607.0 + tpdf_dither(stream.writeDitherState);
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? d + 0.5 : d - 0.5);
+                    int32_t val = static_cast<int32_t>(std::clamp<int64_t>(q, -8388608, 8388607));
                     tempBuf[3 * i + 0] = static_cast<uint8_t>(val & 0xFF);
                     tempBuf[3 * i + 1] = static_cast<uint8_t>((val >> 8) & 0xFF);
                     tempBuf[3 * i + 2] = static_cast<uint8_t>((val >> 16) & 0xFF);
@@ -1048,7 +1189,9 @@ static size_t process_and_write_pcm(
             while (samplesProcessed < numSamples) {
                 size_t chunk = std::min(numSamples - samplesProcessed, (size_t)1024);
                 for (size_t i = 0; i < chunk; ++i) {
-                    tempBuf[i] = static_cast<int16_t>(in32[samplesProcessed + i] >> 16);
+                    double d = (static_cast<double>(in32[samplesProcessed + i]) / 65536.0) + tpdf_dither(stream.writeDitherState);
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? d + 0.5 : d - 0.5);
+                    tempBuf[i] = static_cast<int16_t>(std::clamp<int64_t>(q, -32768, 32767));
                 }
                 size_t written = stream.ringBuffer.write(reinterpret_cast<const uint8_t*>(tempBuf), chunk * sizeof(int16_t));
                 size_t sw = written / sizeof(int16_t);
@@ -1061,7 +1204,9 @@ static size_t process_and_write_pcm(
             while (samplesProcessed < numSamples) {
                 size_t chunk = std::min(numSamples - samplesProcessed, (size_t)1024);
                 for (size_t i = 0; i < chunk; ++i) {
-                    int32_t val24 = in32[samplesProcessed + i] >> 8;
+                    double d = (static_cast<double>(in32[samplesProcessed + i]) / 256.0) + tpdf_dither(stream.writeDitherState);
+                    int64_t q = static_cast<int64_t>(d >= 0.0 ? d + 0.5 : d - 0.5);
+                    int32_t val24 = static_cast<int32_t>(std::clamp<int64_t>(q, -8388608, 8388607));
                     tempBuf[3 * i + 0] = static_cast<uint8_t>(val24 & 0xFF);
                     tempBuf[3 * i + 1] = static_cast<uint8_t>((val24 >> 8) & 0xFF);
                     tempBuf[3 * i + 2] = static_cast<uint8_t>((val24 >> 16) & 0xFF);
@@ -1114,6 +1259,9 @@ static jboolean impl_initNativeDac(JNIEnv*, jobject, jint fd, jint epOut, jint m
     g_epInterval.store(epInterval > 0 ? epInterval : 1);
 
     if (prevFd != fd) {
+        g_ioErrorCount.store(0, std::memory_order_relaxed);
+        g_underrunCount.store(0, std::memory_order_relaxed);
+        g_totalSubmittedUrbs.store(0, std::memory_order_relaxed);
         for (int i = 0; i < NUM_STREAMS; ++i) {
             g_streams[i].resetAll();
         }
@@ -1249,11 +1397,46 @@ static jint impl_writeByteArrayFormat(
     return static_cast<jint>(processed);
 }
 
+static jlongArray impl_getNativeTelemetry(JNIEnv* env, jobject) {
+    jlongArray arr = env->NewLongArray(12);
+    if (!arr) return nullptr;
+    int activeIdx = (!g_streams[1].isPaused.load(std::memory_order_relaxed) &&
+                     g_streams[0].isPaused.load(std::memory_order_relaxed)) ? 1 : 0;
+    int srcRate = g_streams[activeIdx].sourceSampleRate.load(std::memory_order_relaxed);
+    int srcCh = g_streams[activeIdx].sourceChannels.load(std::memory_order_relaxed);
+    int targetRate = g_sampleRate.load(std::memory_order_relaxed);
+    float masterVol = g_masterVolumeScale.load(std::memory_order_relaxed);
+    float streamVol = g_streams[activeIdx].volumeScale.load(std::memory_order_relaxed);
+    bool bitPerfect = g_isRunning.load(std::memory_order_relaxed) &&
+                      (srcCh == 2) && (srcRate == targetRate) &&
+                      (masterVol >= 0.999f) && (streamVol >= 0.999f);
+
+    jlong data[12];
+    data[0] = static_cast<jlong>(g_ioErrorCount.load(std::memory_order_relaxed));
+    data[1] = static_cast<jlong>(g_underrunCount.load(std::memory_order_relaxed));
+    data[2] = static_cast<jlong>(g_usbBusSpeed.load(std::memory_order_relaxed));
+    data[3] = static_cast<jlong>(g_microframeFps.load(std::memory_order_relaxed));
+    data[4] = static_cast<jlong>(g_isoPacketsPerUrb.load(std::memory_order_relaxed));
+    data[5] = static_cast<jlong>(g_numUrbs.load(std::memory_order_relaxed));
+    data[6] = static_cast<jlong>(RING_BUFFER_SIZE);
+    data[7] = static_cast<jlong>(g_streams[activeIdx].ringBuffer.available());
+    data[8] = static_cast<jlong>(srcRate);
+    data[9] = static_cast<jlong>(srcCh);
+    data[10] = bitPerfect ? 1LL : 0LL;
+    data[11] = static_cast<jlong>(g_totalSubmittedUrbs.load(std::memory_order_relaxed));
+    env->SetLongArrayRegion(arr, 0, 12, data);
+    return arr;
+}
+
 // ---------------------------------------------------------------------------
 // JNI exports — dual package names
 // ---------------------------------------------------------------------------
 
 #define EXPORT_PAIR(pkg) \
+extern "C" JNIEXPORT jlongArray JNICALL \
+Java_##pkg##_UsbDirectDacManager_nativeGetTelemetry(JNIEnv* e, jobject t) \
+{ return impl_getNativeTelemetry(e, t); } \
+\
 extern "C" JNIEXPORT void JNICALL \
 Java_##pkg##_UsbDirectDacManager_suspendNativeUrbThread(JNIEnv* e, jobject t) \
 { impl_suspendNativeUrbThread(e, t); } \

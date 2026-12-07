@@ -446,7 +446,7 @@ override fun onCreate(savedInstanceState: Bundle?) {
         when {
             intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                 Timber.d("MainActivity: ACTION_USB_DEVICE_ATTACHED received, connecting DAC")
-                playerViewModel.usbDirectDacManager.scanAndConnectAttachedDac()
+                playerViewModel.usbDirectDacManager.handleAttachedIntent(intent)
                 intent.action = null
             }
 
@@ -824,6 +824,17 @@ override fun onCreate(savedInstanceState: Bundle?) {
 
         val isUsbDacActive by playerViewModel.isUsbDacActive.collectAsStateWithLifecycle()
         val dacState by playerViewModel.usbDirectDacManager.dacState.collectAsStateWithLifecycle()
+        var showDacDiagnosticsSheet by remember { mutableStateOf(false) }
+
+        if (showDacDiagnosticsSheet) {
+            val currentSong = playerViewModel.stablePlayerState.collectAsStateWithLifecycle().value.currentSong
+            com.yoopen.player.presentation.components.DacDiagnosticsSheet(
+                usbDacManager = playerViewModel.usbDirectDacManager,
+                logBuffer = playerViewModel.playerLogBuffer,
+                currentTrackLabel = currentSong?.let { "${it.artist} — ${it.title}" },
+                onDismiss = { showDacDiagnosticsSheet = false }
+            )
+        }
 
         CompositionLocalProvider(
             LocalAppHapticsConfig provides appHapticsConfig,
@@ -843,7 +854,7 @@ override fun onCreate(savedInstanceState: Bundle?) {
                 isUsbDacActive = isUsbDacActive,
                 onDacPillClick = {
                     scope.launch { drawerState.close() }
-                    playerViewModel.showPlayer()
+                    showDacDiagnosticsSheet = true
                 },
                 onDestinationSelected = { destination ->
                     scope.launch { drawerState.close() }

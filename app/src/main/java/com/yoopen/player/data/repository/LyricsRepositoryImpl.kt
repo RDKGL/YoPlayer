@@ -15,6 +15,7 @@ import com.yoopen.player.data.model.Lyrics
 import com.yoopen.player.data.model.SyncedLine
 import com.yoopen.player.data.model.LyricsSourcePreference
 import com.yoopen.player.data.model.Song
+import com.yoopen.player.data.network.lyrics.LmgLyricsPlusProvider
 import com.yoopen.player.data.network.lyrics.LrcLibApiService
 import com.yoopen.player.data.network.lyrics.LrcLibResponse
 import com.yoopen.player.data.preferences.UserPreferencesRepository
@@ -445,6 +446,19 @@ class LyricsRepositoryImpl @Inject constructor(
         if (cachedJson != null) {
             Timber.tag(TAG).d("===== LOADED LYRICS FROM JSON DISK CACHE =====")
             return@withContext cachedJson
+        }
+
+        val lmgTtmlLyrics = runCatching {
+            LmgLyricsPlusProvider.fetchLyrics(
+                title = song.title,
+                artist = song.displayArtist,
+                durationMs = song.duration
+            )
+        }.getOrNull()
+        if (lmgTtmlLyrics != null && !lmgTtmlLyrics.synced.isNullOrEmpty()) {
+            Timber.tag(TAG).d("Loaded syllable-timed TTML from LmgLyricsPlusProvider")
+            saveLocalLyricsJson(song, lmgTtmlLyrics)
+            return@withContext lmgTtmlLyrics
         }
 
         val currentTime = System.currentTimeMillis()
