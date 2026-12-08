@@ -90,7 +90,7 @@ internal object YoPlayerAccompanistLyricsAdapter {
                 val bgSyllables = if (bgWords != null) {
                     buildSyllables(bgWords, bgStart, bgLineEnd)
                 } else {
-                    listOf(KaraokeSyllable(content = sanitizeLyricLineText(bg.text), start = bgStart, end = bgLineEnd))
+                    buildUnsplitLineSyllables(sanitizeLyricLineText(bg.text), bgStart, bgLineEnd)
                 }
                 listOf(
                     KaraokeLine.AccompanimentKaraokeLine(
@@ -127,7 +127,7 @@ internal object YoPlayerAccompanistLyricsAdapter {
                 val syllables = if (sanitizedWords != null) {
                     buildSyllables(sanitizedWords, start, end)
                 } else {
-                    listOf(KaraokeSyllable(content = lineText, start = start, end = end))
+                    buildUnsplitLineSyllables(lineText, start, end)
                 }
                 KaraokeLine.MainKaraokeLine(
                     syllables = syllables,
@@ -159,14 +159,15 @@ internal object YoPlayerAccompanistLyricsAdapter {
         val result = ArrayList<KaraokeSyllable>(words.size)
         words.forEachIndexed { index, word ->
             val wordStart = word.time.coerceAtLeast(lineStart)
-            val nextStart = words.getOrNull(index + 1)?.time
+            val nextWord = words.getOrNull(index + 1)
             val wordEnd = (word.endTime?.takeIf { it > wordStart }
-                ?: nextStart?.takeIf { it > wordStart }
+                ?: nextWord?.time?.takeIf { it > wordStart }
                 ?: lineEnd)
                 .coerceAtLeast(wordStart + 1)
 
-            val content = if (index > 0 && word.startsNewWord) {
-                " ${word.word}"
+            // Trailing space is required by LyricsLayoutCalculator.groupIntoWords() to detect word boundaries.
+            val content = if (nextWord != null && nextWord.startsNewWord) {
+                "${word.word} "
             } else {
                 word.word
             }
@@ -179,6 +180,19 @@ internal object YoPlayerAccompanistLyricsAdapter {
             )
         }
         return result
+    }
+
+    private fun buildUnsplitLineSyllables(
+        text: String,
+        start: Int,
+        end: Int,
+    ): List<KaraokeSyllable> {
+        val tokens = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return listOf(KaraokeSyllable(content = text, start = start, end = end))
+        return tokens.mapIndexed { index, token ->
+            val content = if (index < tokens.lastIndex) "$token " else token
+            KaraokeSyllable(content = content, start = start, end = end)
+        }
     }
 
     @Suppress("FunctionName")

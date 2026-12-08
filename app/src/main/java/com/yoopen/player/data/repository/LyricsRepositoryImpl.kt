@@ -16,6 +16,7 @@ import com.yoopen.player.data.model.SyncedLine
 import com.yoopen.player.data.model.LyricsSourcePreference
 import com.yoopen.player.data.model.Song
 import com.yoopen.player.data.network.lyrics.LmgLyricsPlusProvider
+import com.yoopen.player.data.network.lyrics.LyricsPlusProvider
 import com.yoopen.player.data.network.lyrics.LrcLibApiService
 import com.yoopen.player.data.network.lyrics.LrcLibResponse
 import com.yoopen.player.data.preferences.UserPreferencesRepository
@@ -446,6 +447,19 @@ class LyricsRepositoryImpl @Inject constructor(
         if (cachedJson != null) {
             Timber.tag(TAG).d("===== LOADED LYRICS FROM JSON DISK CACHE =====")
             return@withContext cachedJson
+        }
+
+        val lyricsPlusResult = runCatching {
+            LyricsPlusProvider.fetchLyrics(
+                title = song.title,
+                artist = song.displayArtist,
+                durationMs = song.duration
+            )
+        }.getOrNull()
+        if (lyricsPlusResult != null && !lyricsPlusResult.synced.isNullOrEmpty()) {
+            Timber.tag(TAG).d("Loaded synced lyrics from LyricsPlusProvider")
+            saveLocalLyricsJson(song, lyricsPlusResult)
+            return@withContext lyricsPlusResult
         }
 
         val lmgTtmlLyrics = runCatching {
